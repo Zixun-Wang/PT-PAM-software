@@ -1,0 +1,14 @@
+[
+  {
+    "gamma_ratio": 0.0045,
+    "frequency_ratio": 1.016,
+    "F": 3.55637,
+    "duration_ps": 55
+  },
+  {
+    "gamma_ratio": 0.009,
+    "frequency_ratio": 1.016,
+    "F": 3.80483,
+    "duration_ps": 80
+  }
+]

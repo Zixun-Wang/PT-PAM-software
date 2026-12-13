@@ -1,0 +1,44 @@
+&CONTROL
+  calculation = 'md'
+  prefix = 'mgo'
+  outdir = './tmp'
+  pseudo_dir = './pseudo'
+  dt = 20
+  nstep = 82684
+  max_seconds = 99900
+  tprnfor = .true.
+  verbosity = 'low'
+  disk_io = 'low'
+/
+&SYSTEM
+  ibrav = 2
+  celldm(1) = 8.0367406464
+  nat = 2
+  ntyp = 2
+  ecutwfc = 100
+  ecutrho = 1200
+  occupations = 'fixed'
+  input_dft = 'pbe'
+  nosym = .true.
+/
+&ELECTRONS
+  conv_thr = 1.0d-11
+  mixing_beta = 0.5
+/
+&IONS
+  ion_dynamics = 'verlet'
+  ion_velocities = 'from_input'
+  pot_extrapolation = 'second_order'
+  wfc_extrapolation = 'second_order'
+/
+ATOMIC_SPECIES
+  Mg 24.305 Mg_ONCV_PBE_sr.upf
+  O  15.999 O_ONCV_PBE_sr.upf
+ATOMIC_POSITIONS (alat)
+  Mg -0.000021248508 0.000021248508 0.000000000000
+  O  0.500032279830 0.499967720170 0.500000000000
+ATOMIC_VELOCITIES
+  Mg 0.000000000000e+00 0.000000000000e+00 0.000000000000e+00
+  O  -0.000000000000e+00 -0.000000000000e+00 -0.000000000000e+00
+K_POINTS (automatic)
+  8 8 8 0 0 0

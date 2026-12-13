@@ -1,0 +1,228 @@
+--- a/PW/src/dynamics_module.f90
++++ b/PW/src/dynamics_module.f90
+@@ -58,6 +58,15 @@
+    INTEGER :: nraise
+    !! parameter used in thermalization
+    INTEGER :: ndof
++   !
++   ! ... drive patch: time-dependent field on ions via Born charges,
++   ! ... viscous damping, optional D=0 depolarization along a fixed axis. Active only if 'drive.dat' exists.
++   !
++   LOGICAL  :: drv_init = .FALSE., drv_on = .FALSE., drv_depol = .FALSE.
++   REAL(DP) :: drv_e0 = 0.D0, drv_omega = 0.D0, drv_phi0 = 0.D0, drv_gamma = 0.D0, drv_eps_inf = 1.D0
++   REAL(DP) :: drv_edir(3) = 0.D0, drv_ndir(3) = 0.D0, drv_et = 0.D0, drv_edep = 0.D0, drv_tfs = 0.D0
++   REAL(DP) :: drv_trise = 0.D0, drv_w = 1.D0   ! sin^2 rise over trise (Ry time units); 0 = none
++   REAL(DP), ALLOCATABLE :: drv_zstar(:), drv_tau0(:,:), drv_fdft(:,:), drv_fext(:,:)
+    !! the number of degrees of freedom
+    INTEGER :: num_accept=0
+    !! Number of the accepted proposal in Smart_MC
+@@ -192,7 +201,7 @@
+       !
+       REAL(DP) :: ekin, etotold
+       REAL(DP) :: total_mass, temp_new, temp_av, elapsed_time
+-      REAL(DP) :: delta(3), ml(3), mlt
++      REAL(DP) :: delta(3), ml(3), mlt, gdt
+       INTEGER  :: na
+       ! istep counts all MD steps, including those of previous runs
+ #if defined (__NPT)
+@@ -276,6 +285,10 @@
+       !
+       ! ... calculate accelerations in a.u. units / alat
+       !
++      ! ... drive patch: external field / depolarization forces (adds to force before the accelerations)
++      IF ( .NOT. drv_init ) CALL drive_read()
++      IF ( drv_on ) CALL drive_forces( istep, force, tau )
++      !
+       FORALL( na = 1:nat ) acc(:,na) = force(:,na) / mass(na) / alat
+       !
+       ! ... Verlet integration scheme
+@@ -288,12 +301,17 @@
+          IF ( lconstrain ) &
+             CALL remove_constr_vec( nat, tau, if_pos, ityp, alat, vel )
+          !
+-         tau_new(:,:) = tau(:,:) + vel(:,:) * dt + 0.5_DP * acc(:,:) * dt**2
+-         tau_old(:,:) = tau(:,:) - vel(:,:) * dt + 0.5_DP * acc(:,:) * dt**2
++         ! ... drive patch: damped Verlet (gdt = gamma*dt; identical to the original when gdt = 0)
++         gdt = 0.D0
++         IF ( drv_on ) gdt = drv_gamma * dt
++         tau_new(:,:) = tau(:,:) + vel(:,:) * dt + 0.5_DP * ( acc(:,:) - gdt / dt * vel(:,:) ) * dt**2
++         tau_old(:,:) = tau(:,:) - vel(:,:) * dt + 0.5_DP * ( acc(:,:) - gdt / dt * vel(:,:) ) * dt**2
+          !
+       ELSE
+          !
+-         tau_new(:,:) = 2.D0*tau(:,:) - tau_old(:,:) + acc(:,:) * dt**2
++         gdt = 0.D0
++         IF ( drv_on ) gdt = drv_gamma * dt
++         tau_new(:,:) = ( 2.D0*tau(:,:) - ( 1.D0 - 0.5_DP * gdt ) * tau_old(:,:) + acc(:,:) * dt**2 ) / ( 1.D0 + 0.5_DP * gdt )
+          !
+       ENDIF
+       !
+@@ -356,6 +374,8 @@
+       !
+       CALL compute_ekin( ekin, temp_new )
+       !
++      IF ( drv_on ) CALL drive_write( istep, etot, ekin )
++      !
+       ! ... update average temperature
+       !
+       temp_av = temp_av + temp_new
+@@ -807,6 +827,116 @@
+    END SUBROUTINE verlet
+    !
+    !------------------------------------------------------------------------
++   SUBROUTINE drive_read()
++      !------------------------------------------------------------------------
++      ! drive patch: read namelist &drive from 'drive.dat' (all ranks read the same small file).
++      ! units: e0 V/Angstrom, omega rad/fs, phi0 rad, gamma 1/fs, zstar(nat) electrons, tau0(3,nat) alat (equilibrium), eps_inf.
++      USE ions_base, ONLY : nat
++      USE constants, ONLY : BOHR_RADIUS_ANGS, RYTOEV
++      IMPLICIT NONE
++      INTEGER :: iun, ios, na
++      LOGICAL :: ex, ldepol
++      REAL(DP) :: e0, omega, phi0, gamma, eps_inf, edir(3), ndir(3), trise
++      REAL(DP), ALLOCATABLE :: zstar(:), tau0(:,:)
++      NAMELIST /drive/ e0, omega, phi0, gamma, eps_inf, edir, ndir, zstar, tau0, ldepol, trise
++      !
++      drv_init = .TRUE.
++      INQUIRE( FILE = 'drive.dat', EXIST = ex )
++      IF ( .NOT. ex ) THEN
++         drv_on = .FALSE.
++         RETURN
++      ENDIF
++      ALLOCATE( zstar(nat), tau0(3,nat) )
++      IF ( .NOT. ALLOCATED( drv_zstar ) ) ALLOCATE( drv_zstar(nat), drv_tau0(3,nat), drv_fdft(3,nat), drv_fext(3,nat) )
++      e0 = 0.D0; omega = 0.D0; phi0 = 0.D0; gamma = 0.D0; eps_inf = 1.D0; ldepol = .FALSE.; trise = 0.D0
++      edir = (/ 1.D0, 0.D0, 0.D0 /); ndir = (/ 0.D0, 0.D0, 1.D0 /); zstar = 0.D0; tau0 = 0.D0
++      OPEN( NEWUNIT = iun, FILE = 'drive.dat', STATUS = 'OLD', ACTION = 'READ', IOSTAT = ios )
++      IF ( ios /= 0 ) CALL errore( 'drive_read', 'cannot open drive.dat', 1 )
++      READ( iun, NML = drive, IOSTAT = ios )
++      CLOSE( iun )
++      IF ( ios /= 0 ) CALL errore( 'drive_read', 'error reading namelist &drive', ABS( ios ) )
++      drv_on = .TRUE.
++      drv_e0 = e0 * BOHR_RADIUS_ANGS / RYTOEV          ! V/A -> Ry/Bohr per unit charge
++      drv_omega = omega * 2.D0 * au_ps * 1.D3          ! rad/fs -> rad per Rydberg time unit (dt unit)
++      drv_gamma = gamma * 2.D0 * au_ps * 1.D3          ! 1/fs -> 1 per Rydberg time unit
++      drv_phi0 = phi0; drv_eps_inf = eps_inf; drv_depol = ldepol
++      drv_trise = trise / ( 2.D0 * au_ps * 1.D3 )      ! fs -> Rydberg time units
++      WRITE( stdout, '(5X,"DRIVE v2: sin^2 rise trise = ",F12.4," fs (0 = constant amplitude)")' ) trise
++      drv_edir = edir / SQRT( SUM( edir**2 ) ); drv_ndir = ndir / SQRT( SUM( ndir**2 ) )
++      drv_zstar = zstar; drv_tau0 = tau0
++      WRITE( stdout, '(/,5X,"DRIVE patch active: E0 = ",ES12.4," V/A  omega = ",ES12.4," rad/fs  phi0 = ",F9.5,&
++                     &"  gamma = ",ES12.4," 1/fs  depol = ",L1,"  eps_inf = ",F9.5)' ) e0, omega, phi0, gamma, ldepol, eps_inf
++      WRITE( stdout, '(5X,"DRIVE edir = ",3F10.6,"   ndir = ",3F10.6)' ) drv_edir, drv_ndir
++      DO na = 1, nat
++         WRITE( stdout, '(5X,"DRIVE atom ",I3,"  Z* = ",F10.6,"  tau0 (alat) = ",3F13.9)' ) na, drv_zstar(na), drv_tau0(:,na)
++      ENDDO
++      DEALLOCATE( zstar, tau0 )
++   END SUBROUTINE drive_read
++   !
++   !------------------------------------------------------------------------
++   SUBROUTINE drive_forces( istep_, force_, tau_ )
++      !------------------------------------------------------------------------
++      ! drive patch: F_i = Z*_i e E(t) e_dir [+ Z*_i e E_dep n], E_dep = -(4 pi e2/(eps_inf Omega)) sum_j Z*_j (u_j . n)
++      USE ions_base, ONLY : nat
++      USE cell_base, ONLY : alat, omega
++      USE constants, ONLY : e2, fpi, pi
++      IMPLICIT NONE
++      INTEGER, INTENT(IN) :: istep_
++      REAL(DP), INTENT(INOUT) :: force_(3,nat)
++      REAL(DP), INTENT(IN) :: tau_(3,nat)
++      INTEGER :: na
++      REAL(DP) :: t, pz, fdep
++      !
++      drv_fdft = force_
++      t = DBLE( istep_ - 1 ) * dt
++      drv_tfs = t * ( 2.D0 * au_ps * 1.D3 )
++      drv_w = 1.D0
++      IF ( drv_trise > 0.D0 .AND. t < drv_trise ) drv_w = SIN( 0.5D0 * pi * t / drv_trise )**2   ! envelope
++      drv_et = drv_e0 * drv_w * COS( drv_omega * t + drv_phi0 )
++      drv_fext = 0.D0
++      DO na = 1, nat
++         drv_fext(:,na) = drv_zstar(na) * drv_et * drv_edir(:)
++      ENDDO
++      drv_edep = 0.D0
++      IF ( drv_depol ) THEN
++         pz = 0.D0
++         DO na = 1, nat
++            pz = pz + drv_zstar(na) * SUM( ( tau_(:,na) - drv_tau0(:,na) ) * drv_ndir(:) ) * alat
++         ENDDO
++         fdep = - fpi * e2 * pz / ( drv_eps_inf * omega )
++         drv_edep = fdep
++         DO na = 1, nat
++            drv_fext(:,na) = drv_fext(:,na) + drv_zstar(na) * fdep * drv_ndir(:)
++         ENDDO
++      ENDIF
++      force_ = force_ + drv_fext
++   END SUBROUTINE drive_forces
++   !
++   !------------------------------------------------------------------------
++   SUBROUTINE drive_write( istep_, etot_, ekin_ )
++      !------------------------------------------------------------------------
++      ! drive patch: one line per MD step on 'drive.out' (ionode only)
++      USE ions_base, ONLY : nat, tau
++      USE cell_base, ONLY : alat
++      USE io_global, ONLY : ionode
++      USE constants, ONLY : BOHR_RADIUS_ANGS, RYTOEV
++      IMPLICIT NONE
++      INTEGER, INTENT(IN) :: istep_
++      REAL(DP), INTENT(IN) :: etot_, ekin_
++      INTEGER :: iun, na
++      REAL(DP) :: fac_v, fac_f
++      !
++      IF ( .NOT. ionode ) RETURN
++      fac_v = alat * BOHR_RADIUS_ANGS / ( 2.D0 * au_ps * 1.D3 )      ! alat per Ry time unit -> A/fs
++      fac_f = RYTOEV / BOHR_RADIUS_ANGS                              ! Ry/Bohr -> eV/A  (also V/A per unit charge)
++      OPEN( NEWUNIT = iun, FILE = 'drive.out', STATUS = 'UNKNOWN', POSITION = 'APPEND', ACTION = 'WRITE' )
++      WRITE( iun, '(I8,200ES22.12)' ) istep_, drv_tfs, drv_et * fac_f, drv_edep * fac_f, etot_, ekin_, &
++            ( tau(:,na) * alat * BOHR_RADIUS_ANGS, na = 1, nat ), ( vel(:,na) * fac_v, na = 1, nat ), &
++            ( drv_fdft(:,na) * fac_f, na = 1, nat ), ( drv_fext(:,na) * fac_f, na = 1, nat ), drv_w
++      CLOSE( iun )
++   END SUBROUTINE drive_write
++   !
++   !------------------------------------------------------------------------
+    SUBROUTINE compute_ekin ( ekin, temp_new )
+      !------------------------------------------------------------------------
+      USE cell_base,      ONLY : alat
+--- a/PW/src/electrons.f90
++++ b/PW/src/electrons.f90
+@@ -807,7 +807,7 @@
+                                &    "too large:",/,5X,                      &
+                                & "Diagonalizing with lowered threshold",/)' )
+               !
+-              ethr = 0.1D0*dr2 / MAX( 1.D0, nelec )
++              ethr = MAX( 0.1D0*dr2 / MAX( 1.D0, nelec ), 1.D-13 )   ! QE 7.5 lower bound (backport)
+               !
+               CYCLE scf_step
+               !
+--- a/PW/src/update_pot.f90
++++ b/PW/src/update_pot.f90
+@@ -405,7 +405,7 @@
+   USE klist,                ONLY : nelec
+   USE paw_variables,        ONLY : okpaw, ddd_paw
+   USE paw_onecenter,        ONLY : PAW_potential
+-  USE mp_pools,             ONLY : my_pool_id
++  USE mp_pools,             ONLY : my_pool_id, inter_pool_comm
+   USE mp_bands,             ONLY : my_bgrp_id, root_bgrp_id, root_bgrp, &
+                                    intra_bgrp_comm, inter_bgrp_comm, nbgrp
+   USE mp,                   ONLY : mp_bcast
+@@ -515,6 +515,7 @@
+              CALL read_rhog( TRIM(dirname) // "charge-old", &
+              root_bgrp, intra_bgrp_comm, ig_l2g, 1, work(:,1:1) )
+         IF( nbgrp > 1 ) CALL mp_bcast( work, root_bgrp_id, inter_bgrp_comm )
++        CALL mp_bcast( work, 0, inter_pool_comm )   ! old density read on pool 0 only -> all pools
+         !
+         ! ...   rho%of_r   ->  oldrho
+         ! ...   work  ->  oldrho2
+@@ -549,10 +550,12 @@
+              CALL read_rhog( TRIM(dirname) // "charge-old2", &
+              root_bgrp, intra_bgrp_comm, ig_l2g, 1, work1(:,1:1) )
+         IF( nbgrp > 1 ) CALL mp_bcast( work1,root_bgrp_id, inter_bgrp_comm )
++        CALL mp_bcast( work1, 0, inter_pool_comm )   ! old density read on pool 0 only -> all pools
+         IF ( my_pool_id == 0 .AND. my_bgrp_id == root_bgrp_id ) &
+              CALL read_rhog( TRIM(dirname) // "charge-old", &
+              root_bgrp, intra_bgrp_comm, ig_l2g, 1, work(:,1:1) )
+         IF( nbgrp > 1 ) CALL mp_bcast( work, root_bgrp_id, inter_bgrp_comm )
++        CALL mp_bcast( work, 0, inter_pool_comm )   ! old density read on pool 0 only -> all pools
+         !
+         ! ...   rho%of_r   ->  oldrho
+         ! ...   work  ->  oldrho2
